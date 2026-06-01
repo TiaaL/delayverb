@@ -1,0 +1,14 @@
+.DS_Store
+
+# Python environments and caches
+.venv/
+__pycache__/
+*.py[cod]
+
+# Local build outputs
+build/
+
+# Local editor and test artifacts
+.vscode/
+.idea/
+.pytest_cache/
