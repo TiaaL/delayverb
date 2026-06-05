@@ -93,6 +93,7 @@ stereoGain(g) = par(i, 2, *(g));
 pickL = _,!;
 pickR = !,_;
 isChoice(x, n) = float(x == n);
+REVERB_DUCK_RATIO = 0.60;
 
 panL(p) = sqrt(1.0 - clamp01((p + 1.0) * 0.5));
 panR(p) = sqrt(clamp01((p + 1.0) * 0.5));
@@ -312,9 +313,10 @@ with {
     revL = reverbReturnL(dryL, dryR, delaySendL, delaySendR);
     revR = reverbReturnR(dryL, dryR, delaySendL, delaySendR);
 
-    wetDuck = duckGain(dryL, dryR);
-    wetL = (delayL + revL) * wetDuck;
-    wetR = (delayR + revR) * wetDuck;
+    delayDuck = duckGain(dryL, dryR);
+    reverbDuck = mix(1.0, delayDuck, REVERB_DUCK_RATIO);
+    wetL = delayL * delayDuck + revL * reverbDuck;
+    wetR = delayR * delayDuck + revR * reverbDuck;
 
     mixedL = mix(dryL, wetL, DRY_WET) * db2lin(OUTPUT_GAIN_DB);
     mixedR = mix(dryR, wetR, DRY_WET) * db2lin(OUTPUT_GAIN_DB);

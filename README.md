@@ -12,7 +12,7 @@ This folder is intentionally separate from the older batch-processing Faust chai
 - SuperTap-inspired dual-tap delay with host/tap/manual tempo sync, per-tap time, level, pan, lowpass, and reverb send
 - Valhalla-inspired JPverb stereo reverb modes with color, modulation, time, size, diffusion, damping, predelay, and tone
 - `Delay To Reverb`, so echoes can smear into the reverb tail
-- input-driven wet ducking
+- input-driven wet ducking, with the reverb tail ducked less deeply than the delay return
 - soft output safety stage
 
 The default preset is voiced as a vocal/instrument space: filtered repeats, a plate-ish tail, and moderate ducking.
@@ -43,6 +43,8 @@ This creates:
 ```text
 build/delay_reverb
 ```
+
+The generated `build/delay_reverb.cpp` file is a build artifact. Make DSP changes in `src/delay_reverb.dsp`, then rebuild.
 
 ## Render A Stereo File
 
@@ -117,6 +119,12 @@ The DSP exposes three tempo sources for plugin wrappers:
 When `Sync To Tempo` is enabled, the delay base time is calculated from `Tempo Source` and `Sync Division`.
 When sync is disabled, the plain millisecond `Time` control is used. The calculated base delay time is clamped to the existing 40-2000 ms range.
 
+The offline auto-reference script estimates BPM from the original backing track.
+It writes that value into `Manual BPM`, enables `Sync To Tempo`, and chooses a
+musical division (`1/8`, `1/8d`, `1/8t`, `1/16d`, etc.) closest to the reference
+space's target delay time. Host/Tap tempo remain available for plugin wrappers,
+but batch renders use Manual BPM because there is no DAW host clock.
+
 The delay section has two main tap lanes:
 
 - `Tap A`: default left-side, clearer repeat lane.
@@ -134,12 +142,32 @@ The reverb section keeps one stable JPverb core but exposes higher-level mode an
 - `Hall`: wider and slower, with a longer tail.
 - `Space`: extended, modulated, delay/reverb hybrid territory.
 
+The offline auto-reference preset chooses a `space_profile` from measured audio
+features instead of a genre label. It uses wet ratio, tail length, wet stereo
+width, wet centroid, and BPM to map references into profiles such as
+`dry_close`, `slap_delay_room`, `short_plate`, `vocal_plate`, `wide_hall`, and
+`ambient_space`. Short-but-wide vocal spaces prefer `Plate` rather than
+`Chamber`, while `Room`/`Chamber` are reserved for genuinely dry, narrow,
+close references.
+
 `Color` shifts the reverb tone and motion:
 
 - `Clean`: open and modern.
 - `Vintage`: darker, more modulated.
 - `Dark`: rolled-off and distant.
 - `Dirty`: more saturated and characterful.
+
+## Wet Level Staging
+
+The final wet level is shaped by several controls in series:
+
+- `Reverb Level`: gain on the JPverb return before it reaches the final dry/wet blend.
+- `Dry Wet`: global blend between the dry signal and the combined delay/reverb return.
+- `Wet Ducking`: input-driven reduction applied to the wet path while the source is active.
+
+Delay repeats still receive the full wet-ducking amount. Reverb uses a lighter ducking ratio internally, so vocal phrases keep the repeats out of the way without pulling the room tail too far back.
+
+Preset edits such as `dry_wet`, `reverb_level_db`, and `wet_ducking_db` are runtime changes and do not require rebuilding. DSP logic edits in `src/delay_reverb.dsp` do require rebuilding the generated processor.
 
 ## Smoke Test
 

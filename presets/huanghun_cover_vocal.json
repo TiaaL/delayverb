@@ -1,7 +1,7 @@
 {
   "_description": "Medium-dark ballad vocal space for the Huanghun cover test.",
   "params": {
-    "dry_wet": 34,
+    "dry_wet": 36,
     "input_gain_db": 0,
     "output_gain_db": -1.5,
     "delay_level_db": -16,
@@ -24,7 +24,7 @@
     "wet_lowpass_hz": 5400,
     "reverb_mode": "hall",
     "reverb_color": "vintage",
-    "reverb_level_db": -8.2,
+    "reverb_level_db": -6.2,
     "reverb_time_s": 2.55,
     "reverb_size": 72,
     "reverb_damping": 50,
@@ -35,7 +35,7 @@
     "delay_to_reverb": 38,
     "reverb_low_tone_db": -0.5,
     "reverb_high_tone_db": -4.5,
-    "wet_ducking_db": 6,
+    "wet_ducking_db": 4.5,
     "duck_threshold_db": -25,
     "safety_drive": 1.1
   }

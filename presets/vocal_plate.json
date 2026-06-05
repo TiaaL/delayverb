@@ -1,7 +1,7 @@
 {
   "_description": "Moderate vocal/instrument plate preset for automatic-mixing tests.",
   "params": {
-    "dry_wet": 30,
+    "dry_wet": 32,
     "input_gain_db": 0,
     "output_gain_db": -1,
     "delay_level_db": -13,
@@ -24,7 +24,7 @@
     "wet_lowpass_hz": 6200,
     "reverb_mode": "plate",
     "reverb_color": "vintage",
-    "reverb_level_db": -8.5,
+    "reverb_level_db": -6.5,
     "reverb_time_s": 2.4,
     "reverb_size": 70,
     "reverb_damping": 44,
@@ -35,7 +35,7 @@
     "delay_to_reverb": 35,
     "reverb_low_tone_db": 0,
     "reverb_high_tone_db": -3,
-    "wet_ducking_db": 7,
+    "wet_ducking_db": 5.5,
     "duck_threshold_db": -24,
     "safety_drive": 1.15
   }

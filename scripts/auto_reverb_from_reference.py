@@ -30,7 +30,61 @@ RENDER_PRESET = ROOT / "scripts" / "render_preset.py"
 EPS = 1e-12
 FRAME_SIZE = 2048
 HOP_SIZE = 512
-WET_RATIO_CALIBRATION = 0.82
+WET_RATIO_CALIBRATION = 0.90
+SYNC_DIVISION_BEATS = {
+    "1/4": 1.0,
+    "1/8d": 0.75,
+    "1/8": 0.5,
+    "1/8t": 1.0 / 3.0,
+    "1/16d": 0.375,
+    "1/16": 0.25,
+}
+REVERB_MODE_TIME_MULT = {
+    "room": 0.42,
+    "chamber": 0.72,
+    "plate": 0.95,
+    "hall": 1.35,
+    "space": 2.15,
+}
+REVERB_MODE_SIZE_RANGE = {
+    "room": (0.25, 0.95),
+    "chamber": (0.45, 1.35),
+    "plate": (0.55, 1.70),
+    "hall": (0.85, 2.35),
+    "space": (1.30, 3.10),
+}
+REVERB_MODE_PREDELAY_MS = {
+    "room": 4.0,
+    "chamber": 12.0,
+    "plate": 18.0,
+    "hall": 28.0,
+    "space": 45.0,
+}
+
+
+def profile_result(
+    profile: str,
+    mode: str,
+    reasons: list[str],
+    *,
+    predelay_bonus_ms: float = 0.0,
+    size_bias: float = 0.0,
+    level_bias_db: float = 0.0,
+    diffusion_bias: float = 0.0,
+    mod_depth_bias: float = 0.0,
+    delay_to_reverb_bias: float = 0.0,
+) -> dict[str, Any]:
+    return {
+        "profile": profile,
+        "reverb_mode": mode,
+        "reasons": reasons,
+        "predelay_bonus_ms": predelay_bonus_ms,
+        "size_bias": size_bias,
+        "level_bias_db": level_bias_db,
+        "diffusion_bias": diffusion_bias,
+        "mod_depth_bias": mod_depth_bias,
+        "delay_to_reverb_bias": delay_to_reverb_bias,
+    }
 
 
 def clamp(value: float, low: float, high: float) -> float:
@@ -39,6 +93,14 @@ def clamp(value: float, low: float, high: float) -> float:
 
 def db(value: float) -> float:
     return 20.0 * math.log10(max(value, EPS))
+
+
+def normalize_bpm(bpm: float) -> float:
+    while bpm < 70.0:
+        bpm *= 2.0
+    while bpm > 180.0:
+        bpm *= 0.5
+    return float(clamp(bpm, 70.0, 180.0))
 
 
 def decode_to_wav(input_path: Path, output_path: Path, sample_rate: int, channels: int) -> None:
@@ -118,6 +180,232 @@ def spectral_centroid(audio: np.ndarray, sample_rate: int) -> float:
         if energy > EPS:
             centroids.append(float(np.sum(freqs * mag) / energy))
     return float(np.median(centroids)) if centroids else 0.0
+
+
+def estimate_bpm(audio: np.ndarray, sample_rate: int) -> dict[str, Any]:
+    if audio.shape[1] < sample_rate * 4:
+        return {"bpm": 120.0, "method": "fallback_short_audio", "confidence": 0.0}
+
+    rms = frame_rms(audio)
+    env = np.maximum(0.0, np.diff(np.log(rms + EPS)))
+    if env.size < 16:
+        return {"bpm": 120.0, "method": "onset_autocorrelation_no_onsets", "confidence": 0.0}
+    env = env - float(np.mean(env))
+
+    fft_size = 1 << int(math.ceil(math.log2(max(2, env.size * 2 - 1))))
+    spectrum = np.fft.rfft(env, fft_size)
+    autocorr = np.fft.irfft(spectrum * np.conj(spectrum), fft_size)[: env.size]
+    hop_seconds = HOP_SIZE / sample_rate
+    min_lag = max(1, int(round((60.0 / 180.0) / hop_seconds)))
+    max_lag = min(autocorr.size - 1, int(round((60.0 / 55.0) / hop_seconds)))
+    if max_lag <= min_lag:
+        return {"bpm": 120.0, "method": "onset_autocorrelation_bad_lag_range", "confidence": 0.0}
+    search = autocorr[min_lag : max_lag + 1]
+    if search.size >= 3:
+        peaks = np.flatnonzero((search[1:-1] >= search[:-2]) & (search[1:-1] >= search[2:])) + 1
+    else:
+        peaks = np.array([], dtype=int)
+    if peaks.size:
+        top = peaks[np.argsort(search[peaks])[-8:]]
+        best_score = -1.0
+        best_lag = int(top[-1] + min_lag)
+        for peak_index in top:
+            lag_value = int(peak_index + min_lag)
+            raw = 60.0 / max(lag_value * hop_seconds, EPS)
+            norm = normalize_bpm(raw)
+            octave_penalty = 0.88 if abs(norm - raw) > 1.0 else 1.0
+            midtempo_bonus = 1.06 if 80.0 <= norm <= 140.0 else 1.0
+            score = float(search[peak_index]) * octave_penalty * midtempo_bonus
+            if score > best_score:
+                best_score = score
+                best_lag = lag_value
+        lag = best_lag
+    else:
+        lag = int(np.argmax(search) + min_lag)
+    raw_bpm = 60.0 / max(lag * hop_seconds, EPS)
+    peak = float(autocorr[lag])
+    confidence = 0.0 if autocorr[0] <= EPS else float(clamp(peak / autocorr[0], 0.0, 1.0))
+    return {
+        "bpm": round(normalize_bpm(raw_bpm), 2),
+        "method": "onset_autocorrelation",
+        "raw_bpm": round(raw_bpm, 2),
+        "confidence": round(confidence, 3),
+    }
+
+
+def choose_delay_sync(bpm: float, target_ms: float, tail: float, wet_ratio: float) -> dict[str, Any]:
+    beat_ms = 60000.0 / max(bpm, 20.0)
+    preference = {
+        "1/8": 0.00,
+        "1/8d": 0.06,
+        "1/4": 0.11,
+        "1/8t": 0.08,
+        "1/16d": 0.10,
+        "1/16": 0.16,
+    }
+    candidates: list[tuple[float, str, float]] = []
+    for division, beats in SYNC_DIVISION_BEATS.items():
+        ms = beat_ms * beats
+        if not 150.0 <= ms <= 760.0:
+            continue
+        score = abs(math.log(max(ms, EPS) / max(target_ms, EPS))) + preference.get(division, 0.0)
+        if tail < 0.85 or wet_ratio < 0.09:
+            if division in {"1/4", "1/8d"}:
+                score += 0.10
+        if tail > 1.55 or wet_ratio > 0.18:
+            if division in {"1/16", "1/16d", "1/8t"}:
+                score += 0.12
+        candidates.append((score, division, ms))
+    if not candidates:
+        return {
+            "sync_to_tempo": False,
+            "sync_division": None,
+            "tempo_source": None,
+            "manual_bpm": round(bpm, 2),
+            "delay_time_ms": int(round(target_ms)),
+            "reason": "no usable tempo division in delay range",
+        }
+    _, division, ms = min(candidates, key=lambda item: item[0])
+    return {
+        "sync_to_tempo": True,
+        "sync_division": division,
+        "tempo_source": "manual",
+        "manual_bpm": round(bpm, 2),
+        "delay_time_ms": int(round(ms)),
+        "target_ms_from_space": int(round(target_ms)),
+    }
+
+
+def choose_space_profile(
+    wet_ratio: float,
+    tail: float,
+    width: float,
+    centroid: float,
+    bpm: float,
+) -> dict[str, Any]:
+    """Choose reverb character from measured space, not a genre label."""
+    reasons = [
+        f"wet={wet_ratio:.3f}",
+        f"tail={tail:.2f}s",
+        f"width={width:.2f}",
+        f"centroid={centroid:.0f}Hz",
+        f"bpm={bpm:.2f}",
+    ]
+
+    very_narrow = width < 0.45
+    narrow = width < 0.70
+    wide = width >= 0.88
+    very_wide = width >= 1.15
+    dry = wet_ratio < 0.075
+    wet = wet_ratio >= 0.16
+    very_wet = wet_ratio >= 0.24
+    short_tail = tail < 0.85
+    medium_tail = tail < 1.55
+    long_tail = tail >= 1.55
+
+    if very_wet and tail >= 2.05 and very_wide:
+        return profile_result(
+            "ambient_space",
+            "space",
+            [*reasons, "very wet, long, and very wide residual"],
+            predelay_bonus_ms=14.0,
+            size_bias=12.0,
+            level_bias_db=0.8,
+            diffusion_bias=4.0,
+            mod_depth_bias=5.0,
+            delay_to_reverb_bias=8.0,
+        )
+
+    if long_tail or (tail >= 1.25 and wet and wide):
+        return profile_result(
+            "wide_hall",
+            "hall",
+            [*reasons, "long/wide enough to need a slower larger tail"],
+            predelay_bonus_ms=10.0,
+            size_bias=8.0,
+            level_bias_db=0.4,
+            diffusion_bias=2.0,
+            mod_depth_bias=2.0,
+            delay_to_reverb_bias=3.0,
+        )
+
+    if dry and short_tail and narrow:
+        if very_narrow and tail < 0.55 and wet_ratio < 0.05:
+            return profile_result(
+                "dry_close",
+                "room",
+                [*reasons, "very dry, short, and narrow close ambience"],
+                predelay_bonus_ms=-10.0,
+                size_bias=-10.0,
+                level_bias_db=-1.5,
+                diffusion_bias=-5.0,
+                mod_depth_bias=-3.0,
+                delay_to_reverb_bias=-5.0,
+            )
+        return profile_result(
+            "slap_delay_room",
+            "chamber",
+            [*reasons, "dry and short, but not wide enough for plate"],
+            predelay_bonus_ms=-4.0,
+            size_bias=-6.0,
+            level_bias_db=-1.0,
+            diffusion_bias=-3.0,
+            mod_depth_bias=-2.0,
+            delay_to_reverb_bias=-4.0,
+        )
+
+    if short_tail or (medium_tail and bpm >= 132.0 and wet_ratio < 0.12):
+        return profile_result(
+            "short_plate",
+            "plate",
+            [*reasons, "short tail but vocal-safe width/brightness favors plate over room"],
+            predelay_bonus_ms=8.0,
+            size_bias=4.0,
+            diffusion_bias=2.0,
+            mod_depth_bias=1.0,
+        )
+
+    return profile_result(
+        "vocal_plate",
+        "plate",
+        [*reasons, "default measured vocal space"],
+        predelay_bonus_ms=4.0,
+        size_bias=3.0,
+        diffusion_bias=1.0,
+        mod_depth_bias=1.0,
+    )
+
+
+def choose_reverb_color(profile: str, centroid: float) -> dict[str, Any]:
+    if profile in {"dry_close", "slap_delay_room"}:
+        if centroid < 2200.0:
+            return {"color": "dark", "high_tone_db": -6.0, "reason": "close profile with low wet centroid"}
+        if centroid < 4400.0:
+            return {"color": "vintage", "high_tone_db": -3.5, "reason": "close profile keeps a darker return"}
+        return {"color": "clean", "high_tone_db": -2.0, "reason": "bright close residual"}
+
+    if centroid < 1800.0:
+        return {"color": "dark", "high_tone_db": -6.0, "reason": "low wet centroid"}
+    if centroid < 3000.0:
+        return {"color": "vintage", "high_tone_db": -3.0, "reason": "moderate wet centroid"}
+    return {"color": "clean", "high_tone_db": -1.8, "reason": "open wet centroid"}
+
+
+def effective_reverb_summary(
+    mode: str,
+    reverb_time_s: float,
+    reverb_size_percent: float,
+    reverb_predelay_ms: float,
+) -> dict[str, float]:
+    size_min, size_max = REVERB_MODE_SIZE_RANGE[mode]
+    size_unit = clamp(reverb_size_percent / 100.0, 0.0, 1.0)
+    effective_size = size_min * (1.0 - size_unit) + size_max * size_unit
+    effective_predelay = REVERB_MODE_PREDELAY_MS[mode] * 0.45 + reverb_predelay_ms * 0.55
+    return {
+        "effective_time_s": round(reverb_time_s * REVERB_MODE_TIME_MULT[mode], 3),
+        "effective_size_scale": round(effective_size, 3),
+        "effective_predelay_ms": round(effective_predelay, 1),
+    }
 
 
 def estimate_tail_seconds(residual: np.ndarray, direct: np.ndarray, sample_rate: int) -> float:
@@ -217,6 +505,7 @@ def solve_reference_space(mix: np.ndarray, backing: np.ndarray, dry: np.ndarray,
     width = stereo_width(wet_residual)
     centroid = spectral_centroid(wet_residual, sample_rate)
     tail = estimate_tail_seconds(wet_residual, direct_vocal, sample_rate)
+    tempo = estimate_bpm(backing, sample_rate)
 
     return {
         "backing_gain": backing_gain,
@@ -231,6 +520,7 @@ def solve_reference_space(mix: np.ndarray, backing: np.ndarray, dry: np.ndarray,
         "wet_width": width,
         "wet_centroid_hz": centroid,
         "tail_seconds": tail,
+        "tempo": tempo,
     }
 
 
@@ -244,36 +534,74 @@ def make_preset(metrics: dict[str, Any], cover: np.ndarray, original_dry: np.nda
     ref_rms = active_rms(original_dry)
     input_gain_db = clamp(db(ref_rms / (cover_rms + EPS)), -9.0, 9.0)
 
-    dry_wet = clamp(12.0 + wet_ratio * 52.0, 16.0, 48.0)
-    reverb_level_db = clamp(-20.0 + wet_ratio * 19.0, -17.5, -7.5)
-    delay_level_db = clamp(reverb_level_db - 8.0, -26.0, -12.0)
+    dry_wet = clamp(14.0 + wet_ratio * 56.0, 18.0, 52.0)
+    base_reverb_level_db = clamp(-18.0 + wet_ratio * 20.0, -15.5, -5.5)
     target_reverb_time_s = clamp(0.65 + tail * 0.68, 0.8, 3.0)
-    reverb_size = clamp(38.0 + tail * 14.0 + width * 6.0, 38.0, 82.0)
+    base_reverb_size = clamp(38.0 + tail * 14.0 + width * 6.0, 38.0, 82.0)
     reverb_damping = clamp(68.0 - centroid / 180.0, 35.0, 72.0)
     wet_lowpass_hz = clamp(centroid * 2.2, 3600.0, 9500.0)
     wet_highpass_hz = clamp(105.0 + wet_ratio * 85.0, 90.0, 220.0)
     delay_width = clamp(52.0 + width * 35.0, 45.0, 92.0)
+    target_delay_ms = float(clamp(260.0 + tail * 85.0, 220.0, 620.0))
+    tempo = metrics.get("tempo") or {}
+    bpm = float(tempo.get("bpm") or 120.0)
+    delay_sync = choose_delay_sync(bpm, target_delay_ms, tail, wet_ratio)
 
-    if target_reverb_time_s < 1.35:
-        reverb_mode = "chamber"
-        mode_time_multiplier = 0.72
-    elif target_reverb_time_s < 2.25:
-        reverb_mode = "plate"
-        mode_time_multiplier = 0.95
-    else:
-        reverb_mode = "hall"
-        mode_time_multiplier = 1.35
+    space_profile = choose_space_profile(wet_ratio, tail, width, centroid, bpm)
+    reverb_mode = str(space_profile["reverb_mode"])
+    mode_time_multiplier = REVERB_MODE_TIME_MULT[reverb_mode]
     reverb_time_s = clamp(target_reverb_time_s / mode_time_multiplier, 0.8, 3.2)
-
-    if centroid < 2200.0:
-        reverb_color = "dark"
-        high_tone = -6.0
-    elif centroid < 4200.0:
-        reverb_color = "vintage"
-        high_tone = -3.5
-    else:
-        reverb_color = "clean"
-        high_tone = -1.5
+    reverb_level_db = clamp(
+        base_reverb_level_db + float(space_profile.get("level_bias_db", 0.0)),
+        -17.5,
+        -5.0,
+    )
+    delay_level_db = clamp(reverb_level_db - 8.0, -26.0, -12.0)
+    reverb_size = clamp(
+        base_reverb_size + float(space_profile.get("size_bias", 0.0)),
+        30.0,
+        90.0,
+    )
+    reverb_diffusion = clamp(
+        72.0 + width * 18.0 + float(space_profile.get("diffusion_bias", 0.0)),
+        62.0,
+        96.0,
+    )
+    reverb_mod_depth = clamp(
+        8.0 + wet_ratio * 22.0 + float(space_profile.get("mod_depth_bias", 0.0)),
+        5.0,
+        30.0,
+    )
+    reverb_predelay_ms = int(
+        clamp(
+            14.0 + (1.0 - wet_ratio) * 22.0 + float(space_profile.get("predelay_bonus_ms", 0.0)),
+            4.0,
+            64.0,
+        )
+    )
+    delay_to_reverb = clamp(
+        16.0 + wet_ratio * 34.0 + float(space_profile.get("delay_to_reverb_bias", 0.0)),
+        8.0,
+        54.0,
+    )
+    color_profile = choose_reverb_color(str(space_profile["profile"]), centroid)
+    reverb_color = str(color_profile["color"])
+    high_tone = float(color_profile["high_tone_db"])
+    effective_reverb = effective_reverb_summary(
+        reverb_mode,
+        reverb_time_s,
+        reverb_size,
+        reverb_predelay_ms,
+    )
+    space_profile = {
+        **space_profile,
+        "reverb_color": reverb_color,
+        "color_reason": color_profile["reason"],
+        "target_effective_time_s": round(target_reverb_time_s, 3),
+        "base_reverb_size": round(base_reverb_size, 2),
+        "base_reverb_level_db": round(base_reverb_level_db, 2),
+        **effective_reverb,
+    }
 
     return {
         "_description": "Generated by auto_reverb_from_reference.py from audio analysis only.",
@@ -282,8 +610,12 @@ def make_preset(metrics: dict[str, Any], cover: np.ndarray, original_dry: np.nda
             "input_gain_db": round(input_gain_db, 2),
             "output_gain_db": -1.5,
             "delay_level_db": round(delay_level_db, 2),
-            "delay_time_ms": int(clamp(260.0 + tail * 85.0, 220.0, 620.0)),
-            "sync_to_tempo": False,
+            "delay_time_ms": delay_sync["delay_time_ms"],
+            "sync_to_tempo": bool(delay_sync["sync_to_tempo"]),
+            "tempo_source": delay_sync["tempo_source"] or "manual",
+            "manual_bpm": delay_sync["manual_bpm"],
+            "sync_division": delay_sync["sync_division"] or "1/8",
+            "_delay_sync": delay_sync,
             "delay_repeats": round(clamp(10.0 + wet_ratio * 34.0, 8.0, 38.0), 2),
             "ping_pong": True,
             "delay_width": round(delay_width, 2),
@@ -301,18 +633,19 @@ def make_preset(metrics: dict[str, Any], cover: np.ndarray, original_dry: np.nda
             "wet_lowpass_hz": round(wet_lowpass_hz, 2),
             "reverb_mode": reverb_mode,
             "reverb_color": reverb_color,
+            "_space_profile": space_profile,
             "reverb_level_db": round(reverb_level_db, 2),
             "reverb_time_s": round(reverb_time_s, 2),
             "reverb_size": round(reverb_size, 2),
             "reverb_damping": round(reverb_damping, 2),
-            "reverb_diffusion": round(clamp(72.0 + width * 18.0, 70.0, 94.0), 2),
-            "reverb_mod_depth": round(clamp(8.0 + wet_ratio * 22.0, 8.0, 24.0), 2),
+            "reverb_diffusion": round(reverb_diffusion, 2),
+            "reverb_mod_depth": round(reverb_mod_depth, 2),
             "reverb_mod_rate_hz": 0.26,
-            "reverb_predelay_ms": int(clamp(14.0 + (1.0 - wet_ratio) * 22.0, 12.0, 36.0)),
-            "delay_to_reverb": round(clamp(16.0 + wet_ratio * 34.0, 14.0, 44.0), 2),
+            "reverb_predelay_ms": reverb_predelay_ms,
+            "delay_to_reverb": round(delay_to_reverb, 2),
             "reverb_low_tone_db": -0.5,
             "reverb_high_tone_db": high_tone,
-            "wet_ducking_db": round(clamp(4.0 + wet_ratio * 8.0, 4.0, 10.0), 2),
+            "wet_ducking_db": round(clamp(3.0 + wet_ratio * 6.5, 3.0, 8.0), 2),
             "duck_threshold_db": -25,
             "safety_drive": 1.1,
         },
@@ -379,6 +712,9 @@ def main() -> int:
         "metrics": str(metrics_path),
         "wet_ratio": metrics["wet_ratio"],
         "tail_seconds": metrics["tail_seconds"],
+        "tempo": metrics.get("tempo"),
+        "delay_sync": preset.get("params", {}).get("_delay_sync"),
+        "space_profile": preset.get("params", {}).get("_space_profile"),
         "wet_width": metrics["wet_width"],
         "wet_centroid_hz": metrics["wet_centroid_hz"],
     }, indent=2, sort_keys=True))
